@@ -1,6 +1,6 @@
 # nanocode
 
-Minimal Claude Code alternatives, adapted from [this repo](https://github.com/1rgs/nanocode). Each script is a single Python file with zero external dependencies (~250-837 lines).
+Minimal Claude Code alternatives, adapted from [this repo](https://github.com/1rgs/nanocode). Each script is a single Python file with zero external dependencies (~250-879 lines).
 
 Besides Claude models the original codebase supports, the adaptation adds support for GPT models from OpenAI, Gemini models from Google, and open-weight models supported by [vllm](https://github.com/vllm-project/vllm/tree/main) hosted via OpenAI Chat Completions API. Below are demonstrations of the four types of models that come with this repo. 
 
@@ -55,11 +55,11 @@ If you want to log in via your Google account to enjoy higher limits for a free 
 
 ##### gemini-cli credentials
 
-These data is public anyway, so I think it is not a problem to write it here, this values allow to pretty easily register nanocode\_gemini as oogle Code Assist:
+These data is public anyway, so I think it is not a problem to write it here, this values allow to pretty easily register nanocode\_gemini as Google Code Assist:
 - `OAUTH_CLIENT_ID`: `681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com`
 - `OAUTH_CLIENT_SECRET`: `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`
 
-For project ID you may use your own (described below or [here](https://geminicli.com/docs/get-started/authentication/#set-your-google-cloud-project)), or just rely on default `cloudshell-gca` project id (same as fallback in gemini-cli). Both ways are tested.
+For project ID you may use your own (described below or [here](https://geminicli.com/docs/get-started/authentication/#set-your-google-cloud-project)), or just rely on default project id (same as fallback in gemini-cli). Code-Assist now rely on `loadCodeAssit` call to get real gcloud project ID, and only default now works (I think you need to have paid plan to use it on your own gcloud project). It is better to rely on default, but old `cloudshell-gca` work as `"project_id"` value for `client_secret.json`. Only default fallback is tested.
 
 ##### Creating client\_secret.json
 

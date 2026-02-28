@@ -44,6 +44,8 @@ DEFAULT_MODEL = "gemini-3-flash-preview"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 # Gemini code_assist REST endpoint (v1internal)
 CODE_ASSIST_API_BASE = "https://cloudcode-pa.googleapis.com/v1internal"
+# Cache used for code-assists and oauth2
+CACHE: Dict[str, any] = {"session_id": uuid.uuid4() }
 # OAuth2 credentials
 GEMINI_OAUTH2_SCOPES = ["https://www.googleapis.com/auth/generative-language.retriever"]
 CODE_ASSIST_OAUTH2_SCOPES = ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile", "openid"]
@@ -252,7 +254,7 @@ def web_get(args):
 
 TOOLS = {
     "read": (
-        "Read file with line numbers (file path, not directory)",
+        "Read file with line numbers (file path, not directory). 'offset' specifies first line that will be read and 'limit' specifies number of lines that will be read.",
         {"path": "string", "offset": "number?", "limit": "number?"},
         read,
         tool_preview_args("read"),
@@ -413,6 +415,36 @@ def gemini_get_oauth2_credentials(scopes):
     except ImportError:
         raise RuntimeError("Missing google-auth and google-auth-oauthlib libraries. Cannot login via OAuth2")
 
+def load_code_assist(creds):
+    """
+     Calls:
+        POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist
+     """
+    url = f"{CODE_ASSIST_API_BASE}:loadCodeAssist"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {creds.token}",
+        "User-Agent": "GeminiCLI/0.29.0 (linux; x64)" # Mimic the CLI's user agent
+    }
+    body = {
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI"
+        }
+    }
+    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT") or None
+    if  project_id:
+        body["cloudaicompanionProject"] = project_id
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
 def gemini_generate_content_code_assist(
     contents: List[Dict[str, Any]],
     system_prompt: str,
@@ -422,16 +454,23 @@ def gemini_generate_content_code_assist(
 ) -> Dict[str, Any]:
     """
     Calls:
-      POST https://cloudcode-pa.googleapis.com/v1internal/:generateContent
+      POST https://cloudcode-pa.googleapis.com/v1internal:generateContent
     """
     creds = gemini_get_oauth2_credentials(CODE_ASSIST_OAUTH2_SCOPES)
+    if not CACHE.get("project_id"):
+        load_response = load_code_assist(creds)
+        if not load_response.get("currentTier"):
+            raise RuntimeError(f"User is not onboarded. This account state is not supported. Try to use code-assist on this account in any of the official integrations first, after logging it trough one of official products it should start to work in nanocode too.")
+        CACHE["project_id"] = load_response.get("cloudaicompanionProject")
     url = f"{CODE_ASSIST_API_BASE}:generateContent"
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {creds.token}"
+        "Authorization": f"Bearer {creds.token}",
+        "User-Agent": f"GeminiCLI/0.29.0/{model} (linux; x64)" # Mimic the CLI's user agent
     }
     request = {
-        "systemInstruction": {"parts": {"text": system_prompt}},
+        "session_id": str(CACHE.get("session_id")),
+        "systemInstruction": {"role": "user", "parts": [{"text": system_prompt}]},
         "contents": contents,
         "generationConfig": {"maxOutputTokens": int(max_output_tokens)},
         "tools": [{"function_declarations": make_function_declarations()}],
@@ -439,7 +478,7 @@ def gemini_generate_content_code_assist(
     }
     body = {
         "model": model,
-        "project": os.environ.get("GOOGLE_CLOUD_PROJECT", "cloudshell-gca"),
+        "project": CACHE.get("project_id"),
         "user_prompt_id": str(uuid.uuid4()),
         "request": request,
     }
@@ -494,7 +533,7 @@ def gemini_generate_content_int(
         raise RuntimeError("Invalid authentication method specified.")
 
     body = {
-        "system_instruction": {"parts": {"text": system_prompt}},
+        "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "generationConfig": {"maxOutputTokens": int(max_output_tokens)},
         "tools": [{"function_declarations": make_function_declarations()}],
@@ -543,8 +582,8 @@ def gemini_generate_content(
                         timeout = float(match.group(1))
                     break
 
-            print(f"\n{YELLOW}⏺ Rate-limited, waiting {timeout}s ({error["message"]}){RESET}")
-            time.sleep(timeout)
+            print(f"\n{YELLOW}⏺ Rate-limited: {error["message"]}{RESET}")
+            time.sleep(timeout + 0.01) # Add a little delay on top because otherwise rate-limiting comes twice in a row
             return gemini_generate_content(
                 contents,
                 system_prompt,
@@ -673,7 +712,7 @@ def parse_args():
         "--auth_mode",
         default="key",
         choices=["key", "oauth2", "code_assist"],
-        help="Select authentication method, API key is simple, but have lower limits for a free tier: key (default), oauth2.",
+        help="Select authentication method, API key is simpler, but has lower limits for a free tier: key (default), oauth2, code_assist.",
     )
     return p.parse_args()
 
@@ -757,6 +796,7 @@ def main():
                 if calls and model_content:
                     # Append the model content that contains the functionCall(s)
                     contents.append(model_content)
+                    parts = []
 
                     for call in calls:
                         tool_name = call["name"]
@@ -772,21 +812,23 @@ def main():
                         elif len(preview) > 60:
                             preview += "..."
                         print(f"  {DIM}⎿  {preview}{RESET}")
-
-                        # Send the tool result back as a functionResponse part
-                        contents.append(
+                        # Multiple tool calls should be formatted as multiple entries in parts array. This was found accidentally by trying it (because API was throwing errors for responses when multiple calls were in one message)
+                        parts.append(
                             {
-                                "role": "user",
-                                "parts": [
-                                    {
-                                        "functionResponse": {
-                                            "name": tool_name,
-                                            "response": {"result": result},
-                                        }
-                                    }
-                                ],
+                                "functionResponse": {
+                                    "name": tool_name,
+                                    "response": {"result": result},
+                                }
                             }
                         )
+
+                    # Send the tool result back as a functionResponse part
+                    contents.append(
+                        {
+                            "role": "user",
+                            "parts": parts,
+                        }
+                    )
 
                     # Continue loop: model should now incorporate tool outputs
                     continue
